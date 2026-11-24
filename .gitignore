@@ -1,0 +1,12 @@
+# 只把 script/ 源码纳入版本库；根目录其余文件一律忽略。
+# 这样可防止把 Roblox 客户端二进制、IDA 逆向数据库，
+# 以及运行时才生成的账号凭证 sauth.txt(--ROBLOSECURITY) 误提交到公开仓库。
+/*
+!/.gitignore
+!/script/
+
+# 显式声明：以下文件即使被上面的规则放行也绝不提交
+sauth.txt
+*.ROBLOSECURITY
+*.cookie
+*.bak
