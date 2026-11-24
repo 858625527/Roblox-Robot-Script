@@ -359,11 +359,19 @@ end
 - `Direct = true`：跳过寻路，直线走向目标。
 - `FallbackDirect = true`：寻路返回 `NoPath` 时退回直线移动（否则直接失败返回 `false`）。
 - `AgentParams`：传给 `CreatePath` 的寻路参数表；省略时直接复用 `options`（未知键被忽略）。
+- `Animation`：可选走路动画。可传 AnimationId 字符串、Animation 实例，或已 `LoadAnimation` 的
+  AnimationTrack；移动期间循环播放，返回时停止（由字符串/Animation 内部创建的轨道会一并 Destroy，
+  传入的现成轨道只停不销毁）。本客户端不会随移动自动播放动画（见下方说明），需要走路动画时用此项，
+  或自行 `Play`/`Stop`。角色的 Animator 尚未复制或参数非法时静默跳过，不影响移动。
 
 必须在自动启动的脚本或 Signal 回调中调用（内部需要挂起）。移动每帧设置 `RootPart.CFrame` 并面向
 前进方向，按约 30 Hz 节流发送 `game:AyncPart` 快照，到达终点时将速度清零并补发最终快照。再次调用
 `MoveTo` 会取消上一次尚在进行的移动；返回前触发 `Humanoid.MoveToFinished(reached)` 信号。角色更换、
 对象销毁、会话重置或超时都会结束移动并返回 `false`。到达判定、发包成功不代表服务端接受了该位置。
+
+关于动画：`MoveTo` 只驱动根部件位置，不经过 Humanoid 状态机，也没有 Roblox 默认的 Animate 脚本，
+所以不会自动播放走路动画——本客户端的动画是独立的手动接口（`Animator:LoadAnimation` + `Play`/`Stop`）。
+用 `options.Animation` 即可在移动期间自动播放并在结束时停止；它经 `OnCombinedUpdate` 复制，其他玩家可见。
 
 ## Humanoid 攻击（Attack）
 
@@ -386,6 +394,39 @@ humanoid:Attack(targetPlayer)            -- 面向目标并挥一次
 返回是否发出了一次攻击：角色未装备任何 Tool 时返回 `false`（便于在循环里反复调用），否则返回 `true`。
 必须在自动启动的脚本或 Signal 回调中调用（`HoldSeconds > 0` 时内部会 `task.wait`）。单次调用只挥一次，
 连续攻击由调用方循环控制。发出激活事件不代表服务端判定命中或造成伤害。
+
+## Humanoid 转向（TurnTo）
+
+项目没有现成的转向接口，转向本身靠设置 `HumanoidRootPart.CFrame` 的旋转再 `game:AyncPart` 发包
+（与复制别人 CFrame 的做法一致）。`Humanoid:TurnTo(target, options?)` 把这套封装为公开方法，
+作用于本地玩家当前角色，只改水平朝向（yaw）。
+
+```lua
+local humanoid = character:WaitForChild("Humanoid")
+
+humanoid:TurnTo(targetPlayer)                 -- 瞬间朝向某个玩家/部件/Model/点
+humanoid:TurnTo(Vector3.new(0, 0, -50))       -- 瞬间朝向一个世界坐标点
+humanoid:TurnTo(90)                           -- 瞬间转到绝对朝向角 90°（= Orientation.Y）
+humanoid:TurnTo(target, {TurnSpeed = 360})    -- 以 360°/秒平滑转向，挂起到转到为止
+```
+
+`target`：
+
+- 数字 —— 绝对朝向角，单位度，等于 `Orientation.Y`；
+- `Vector3` / `BasePart` / `Model` / `Player` —— 朝向该点（取其 `HumanoidRootPart` 或首个部件）。
+
+`options`（均可选）：
+
+- `TurnSpeed`：角速度（度/秒）。省略或 ≤ 0 时为**瞬间转向**（不挂起）；> 0 时为**平滑转向**，
+  每帧按该速度沿最短方向逼近目标朝向，必须在自动启动的脚本或 Signal 回调中调用（内部会挂起）。
+- `Tolerance`：平滑模式下的到位判定角（度），缺省 1。
+- `Timeout`：平滑模式超时秒数，缺省按需转过的角度 ÷ 角速度估算并留三倍余量。
+- `Animation`：可选转身动画，**仅平滑模式生效**。取值同 `MoveTo` 的 `Animation`（AnimationId 字符串 /
+  Animation 实例 / 已加载的 AnimationTrack）；转向期间循环播放，返回时停止。瞬间转向不播放动画。
+
+返回是否完成转向：目标与自身水平重合（无法确定方向）返回 `false`；平滑模式超时或被打断返回 `false`。
+`TurnTo` 与 `MoveTo` 共用同一个内部令牌，调用其一会取消另一方正在进行的循环，避免同时争抢根部件。
+瞬间转向会把线/角速度清零并发一帧快照；发包成功不代表服务端接受该朝向。
 
 ## 数据入口与边界
 

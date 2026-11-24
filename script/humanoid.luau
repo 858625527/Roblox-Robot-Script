@@ -347,6 +347,63 @@ end
 
 local moveSendInterval = 1 / 30 -- 物理快照发送节流（本地每帧更新 CFrame，按此频率发包）
 
+-- 把动画参数解析为可播放的 AnimationTrack。spec 可为：
+--   AnimationId 字符串 / Animation 实例 / 已加载的 AnimationTrack。
+-- 返回 (track, owns)：owns 为 true 表示由本函数创建、结束时应 Destroy。
+-- 无 Animator 或参数非法时返回 (nil, false)，动画是可选项，不影响移动/转向本身。
+local function resolveAnimationTrack(humanoid, spec)
+    if spec == nil then
+        return nil, false
+    end
+    if Instance.is(spec) and spec.ClassName == "AnimationTrack" then
+        return spec, false -- 用户自管的轨道，不归我们销毁
+    end
+    local animator = humanoid:FindFirstChildOfClass("Animator")
+    if animator == nil then
+        return nil, false
+    end
+    local animation
+    if type(spec) == "string" then
+        if spec == "" then
+            return nil, false
+        end
+        animation = Instance.new("Animation")
+        animation.AnimationId = spec
+    elseif Instance.is(spec) and spec.ClassName == "Animation" then
+        animation = spec
+    else
+        return nil, false
+    end
+    local ok, track = pcall(animator.LoadAnimation, animator, animation)
+    if ok and track then
+        return track, true
+    end
+    return nil, false
+end
+
+local function startAnimation(track)
+    if track == nil then
+        return
+    end
+    pcall(function()
+        track.Looped = true
+        track:Play()
+    end)
+end
+
+local function stopAnimation(track, owns)
+    if track == nil then
+        return
+    end
+    pcall(function()
+        if owns then
+            track:Destroy() -- Destroy 内部会先 Stop
+        else
+            track:Stop()
+        end
+    end)
+end
+
 -- 沿寻路航点把本地角色移动到目标；挂起直到到达或失败，返回是否到达，并触发 MoveToFinished。
 -- 注意：与 Roblox 不同，本方法内置寻路且会挂起当前协程（走到才返回）。
 function Humanoid:MoveTo(target, options)
@@ -404,6 +461,10 @@ function Humanoid:MoveTo(target, options)
     local reached = false
     local finished = false
     local sendAccumulator = 0
+
+    -- 可选走路动画：移动期间循环播放，返回前停止。
+    local animTrack, ownsAnim = resolveAnimationTrack(self, options.Animation)
+    startAnimation(animTrack)
 
     local connection
     local function stop()
@@ -492,6 +553,7 @@ function Humanoid:MoveTo(target, options)
             end
         end
     end
+    stopAnimation(animTrack, ownsAnim)
     self.MoveToFinished:Fire(reached)
     return reached
 end
@@ -552,6 +614,134 @@ function Humanoid:Attack(target, options)
     end
     tool:Deactivate()
     return true
+end
+
+-- 把角度规整到 (-pi, pi]，用于取最短转向方向。
+local function wrapAngle(angle)
+    return (angle + math.pi) % (2 * math.pi) - math.pi
+end
+
+-- 让本地角色水平转向目标。target 可为：
+--   数字           —— 绝对朝向角（度，等于 Orientation.Y）；
+--   Vector3/部件/Model/Player —— 朝向该点。
+-- 默认瞬间转向并发一帧快照；options.TurnSpeed（度/秒）> 0 时按该角速度平滑转向并挂起到完成。
+-- 返回是否完成转向：目标与自身重合（无法定方向）返回 false，平滑模式超时/被打断返回 false。
+function Humanoid:TurnTo(target, options)
+    local owner, player, character, root = characterContext(self)
+    options = options or {}
+    if type(options) ~= "table" then
+        error("[Humanoid] TurnTo options must be a table", 2)
+    end
+
+    -- 目标朝向角（弧度，与 CFrame.fromOrientation(0, yaw, 0) 同一约定）。
+    local targetYaw
+    if type(target) == "number" then
+        if target ~= target then
+            error("[Humanoid] TurnTo heading must be a valid number", 2)
+        end
+        targetYaw = math.rad(target)
+    else
+        local goal = resolvePosition(target, owner)
+        if goal == nil then
+            error("[Humanoid] TurnTo target must be a number, Vector3, BasePart, Model or Player", 2)
+        end
+        local position = root.Position
+        local dirX = goal.X - position.X
+        local dirZ = goal.Z - position.Z
+        if dirX * dirX + dirZ * dirZ <= 1e-8 then
+            return false -- 目标与自身水平重合，无法确定朝向
+        end
+        targetYaw = math.atan2(-dirX, -dirZ)
+    end
+
+    local turnSpeed = options.TurnSpeed
+
+    -- 瞬间转向：取消进行中的移动/转向循环，直接设朝向并发快照。
+    if type(turnSpeed) ~= "number" or turnSpeed <= 0 then
+        self.m_moveToken += 1
+        root.CFrame = CFrame.fromOrientation(0, targetYaw, 0):WithPosition(root.Position)
+        root.AssemblyLinearVelocity = Vector3.new()
+        root.AssemblyAngularVelocity = Vector3.new()
+        owner:AyncPart(root)
+        return true
+    end
+
+    -- 平滑转向：按角速度逐帧逼近目标朝向，挂起当前协程直到完成。
+    if not Scheduler.CanYield() then
+        error("[Humanoid] TurnTo with TurnSpeed must run inside a LocalScript or Signal callback", 2)
+    end
+    local tolerance = if type(options.Tolerance) == "number" then options.Tolerance else 1
+    local toleranceRad = math.rad(math.max(0, tolerance))
+    local rate = math.rad(turnSpeed)
+
+    self.m_moveToken += 1
+    local token = self.m_moveToken
+    local reached = false
+    local finished = false
+    local sendAccumulator = 0
+
+    -- 可选转身动画：转向期间循环播放，返回前停止（仅平滑模式）。
+    local animTrack, ownsAnim = resolveAnimationTrack(self, options.Animation)
+    startAnimation(animTrack)
+
+    local connection
+    local function stop()
+        if connection then
+            connection:Disconnect()
+            connection = nil
+        end
+    end
+
+    connection = Runtime.RunService:BindToSimulation(function(dt)
+        if finished or dt <= 0 then
+            return
+        end
+        if self.m_moveToken ~= token or self.m_destroyed
+            or player.Character ~= character or self.Parent ~= character then
+            finished = true
+            return
+        end
+        local activeRoot = self.RootPart
+        if activeRoot == nil then
+            finished = true
+            return
+        end
+        local _, currentYaw = activeRoot.CFrame:ToOrientation()
+        local diff = wrapAngle(targetYaw - currentYaw)
+        local newYaw
+        if math.abs(diff) <= toleranceRad then
+            newYaw = targetYaw
+            reached = true
+            finished = true
+        else
+            local stepAngle = math.min(rate * dt, math.abs(diff))
+            newYaw = currentYaw + (if diff >= 0 then stepAngle else -stepAngle)
+        end
+        activeRoot.CFrame = CFrame.fromOrientation(0, newYaw, 0):WithPosition(activeRoot.Position)
+        activeRoot.AssemblyLinearVelocity = Vector3.new()
+        activeRoot.AssemblyAngularVelocity = Vector3.new()
+        sendAccumulator += dt
+        if finished or sendAccumulator >= moveSendInterval then
+            sendAccumulator = 0
+            owner:AyncPart(activeRoot)
+        end
+    end)
+
+    local timeout = options.Timeout
+    if type(timeout) ~= "number" then
+        local _, startYaw = root.CFrame:ToOrientation()
+        timeout = math.abs(wrapAngle(targetYaw - startYaw)) / rate * 3 + 5
+    end
+    Scheduler.Await(function()
+        return finished
+    end, timeout, stop)
+    stop()
+    if not finished then
+        self.m_moveToken += 1
+        reached = false
+    end
+    stopAnimation(animTrack, ownsAnim)
+    return reached
 end
 
 function Humanoid:Destroy()
