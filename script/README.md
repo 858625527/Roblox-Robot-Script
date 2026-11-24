@@ -363,6 +363,9 @@ end
   AnimationTrack；移动期间循环播放，返回时停止（由字符串/Animation 内部创建的轨道会一并 Destroy，
   传入的现成轨道只停不销毁）。本客户端不会随移动自动播放动画（见下方说明），需要走路动画时用此项，
   或自行 `Play`/`Stop`。角色的 Animator 尚未复制或参数非法时静默跳过，不影响移动。
+- `Until`：外部中断谓词 `function(): boolean`，每帧调用一次；返回假（或内部报错）即**提前停下并返回
+  `false`**。用于追逐会移动的目标：到达攻击距离、目标走远（需重算路径）、目标消失时返回 `false`，
+  由上层循环重新调用 `MoveTo` 形成周期重寻路。配合 `FallbackDirect = true` 可避免被挡算不出路时空转。
 
 必须在自动启动的脚本或 Signal 回调中调用（内部需要挂起）。移动每帧设置 `RootPart.CFrame` 并面向
 前进方向，按约 30 Hz 节流发送 `game:AyncPart` 快照，到达终点时将速度清零并补发最终快照。再次调用
@@ -373,27 +376,25 @@ end
 所以不会自动播放走路动画——本客户端的动画是独立的手动接口（`Animator:LoadAnimation` + `Play`/`Stop`）。
 用 `options.Animation` 即可在移动期间自动播放并在结束时停止；它经 `OnCombinedUpdate` 复制，其他玩家可见。
 
-## Humanoid 攻击（Attack）
+## 攻击（无独立接口）
 
-`Humanoid:Attack(target?, options?)` 让本地玩家当前角色面向目标并挥动已装备的武器 Tool，复用项目的
-`Tool:Activate()` / `Tool:Deactivate()` 路径（见 Humanoid 装备一节）。
+本项目**不提供**"攻击"接口——Roblox 原生也没有 Attack API。攻击行为由调用方**内联**完成：先用
+`Humanoid:TurnTo(target)` 面向目标，再对手中已装备的 Tool 调 `Tool:Activate()`（需要时配合
+`Tool:Deactivate()` 收回）。`Tool:Activate()`/`Tool:Deactivate()` 见「Humanoid 装备与收起」一节。
 
 ```lua
 local humanoid = character:WaitForChild("Humanoid")
-humanoid:EquipTool(tool)                 -- 先装备武器
--- ... 等 tool.Parent == character ...
-humanoid:Attack(targetPlayer)            -- 面向目标并挥一次
+local tool = humanoid.Parent:FindFirstChildOfClass("Tool") -- 已装备在角色上的 Tool
+if tool then
+    humanoid:TurnTo(targetPlayer)   -- 面向目标
+    tool:Activate()                 -- 使用手中物品
+    task.wait(0.1)                  -- 需要保持时
+    tool:Deactivate()
+end
 ```
 
-`target` 可为 `nil`（只挥动不转向）、`Vector3`、`BasePart`、`Model` 或 `Player`。`options`（均可选）：
-
-- `Tool`：指定要使用的 Tool，必须是当前已装备在角色上的 Tool；省略时取角色下第一个 Tool 子对象。
-- `Face = false`：不转向目标（缺省会把角色正面朝向目标水平方向并发一次快照）。
-- `HoldSeconds`：`Activate` 与 `Deactivate` 之间的保持时长，缺省 0.1 秒；`0` 表示同帧激活并收回。
-
-返回是否发出了一次攻击：角色未装备任何 Tool 时返回 `false`（便于在循环里反复调用），否则返回 `true`。
-必须在自动启动的脚本或 Signal 回调中调用（`HoldSeconds > 0` 时内部会 `task.wait`）。单次调用只挥一次，
-连续攻击由调用方循环控制。发出激活事件不代表服务端判定命中或造成伤害。
+`custom/hunter.luau` 的 ATTACK 状态即是一个完整示例（含武器掉落后回到 EQUIP、攻击冷却等）。
+发出激活事件不代表服务端判定命中或造成伤害。
 
 ## Humanoid 转向（TurnTo）
 
@@ -421,12 +422,44 @@ humanoid:TurnTo(target, {TurnSpeed = 360})    -- 以 360°/秒平滑转向，挂
   每帧按该速度沿最短方向逼近目标朝向，必须在自动启动的脚本或 Signal 回调中调用（内部会挂起）。
 - `Tolerance`：平滑模式下的到位判定角（度），缺省 1。
 - `Timeout`：平滑模式超时秒数，缺省按需转过的角度 ÷ 角速度估算并留三倍余量。
+- `Track`：**跟枪**，**仅平滑模式生效**。为 `true` 且 `target` 是实例（Player/部件/Model）时，转向
+  途中每帧用目标**当前位置**重新瞄准（对准移动目标）；目标消失则停下返回 `false`。`target` 为数字或
+  `Vector3`（固定朝向/定点）时此项无意义。缺省 `false`（转向调用时刻锁定的固定朝向角）。
 - `Animation`：可选转身动画，**仅平滑模式生效**。取值同 `MoveTo` 的 `Animation`（AnimationId 字符串 /
   Animation 实例 / 已加载的 AnimationTrack）；转向期间循环播放，返回时停止。瞬间转向不播放动画。
 
 返回是否完成转向：目标与自身水平重合（无法确定方向）返回 `false`；平滑模式超时或被打断返回 `false`。
 `TurnTo` 与 `MoveTo` 共用同一个内部令牌，调用其一会取消另一方正在进行的循环，避免同时争抢根部件。
 瞬间转向会把线/角速度清零并发一帧快照；发包成功不代表服务端接受该朝向。
+
+## 寻路 + 攻击状态机示例
+
+`custom/hunter.luau` 是一个把上述接口串起来的简单状态机示例：装备武器 → 锁定最近的敌人 →
+寻路靠近（追移动目标，周期重算路径）→ 近战攻击。启用方式是把文件名加进 `init.luau` 顶部的
+`local_script`，例如 `local local_script = {"hunter"}`。
+
+敌我判定按**名单匹配**（玩家 `Name`）：文件顶部的 `ENEMIES` 非空时只打名单内的玩家；`ENEMIES`
+为空时除自己和 `FRIENDS` 外都算敌人，`FRIENDS` 始终不打。无目标时**保持原地**只周期扫描（暂不做
+巡逻与低血撤退）。
+
+状态与转移：
+
+```
+SPAWN ─(角色就绪)→ EQUIP ─(武器在手)→ ACQUIRE
+ACQUIRE ─有目标→ CHASE  / ─无目标→ IDLE
+CHASE  ─进入攻击距离→ ATTACK / ─目标走远→ CHASE(重算) / ─目标没了→ ACQUIRE
+ATTACK ─出攻击距离(带迟滞)→ CHASE / ─武器掉了→ EQUIP / ─目标没了→ ACQUIRE
+IDLE   ─发现目标→ ACQUIRE
+任意   ─角色消失→ 结束本次 run，等 CharacterAdded 重新开始
+```
+
+关键设计：整个状态机是**单协程循环**（靠 `MoveTo`/`TurnTo`/`task.wait` 自身挂起推进）；追逐移动目标
+靠 `MoveTo` 的 `Until` 谓词在"到达攻击距离 / 目标走远 / 目标消失"时中断，再由 `CHASE` 重新寻路；
+进出攻击用 `ATTACK_RANGE` 与 `RANGE_MARGIN` 做迟滞避免临界抖动；循环末尾有一帧 `Heartbeat:Wait`
+兜底，保证任何状态组合都不会变成忙循环。文件顶部的参数（攻击距离、冷却、重寻路阈值、武器名、
+走路动画 ID 等）可按具体游戏调整。ATTACK 状态是**内联**的"`TurnTo` 面向目标 + `Tool:Activate()`"
+（本项目不提供 Attack 接口）：前摇用 `TurnTo` 的平滑模式（`TURN_SPEED` 度/秒，挂起到转到为止再
+`Activate`；设 `nil`/≤0 则瞬间转向），武器掉落会回到 EQUIP 重新装备。
 
 ## 数据入口与边界
 

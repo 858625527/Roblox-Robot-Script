@@ -5,7 +5,6 @@ local CFrame = require("cframe")
 local Vector3 = require("vector3")
 local Signal = require("signal")
 local Runtime = require("roblox_runtime")
-local Task = require("task")
 local Humanoid = {}
 Humanoid.__newindex = Instance.__newindex
 Humanoid.__tostring = Instance.__tostring
@@ -415,6 +414,10 @@ function Humanoid:MoveTo(target, options)
     if type(options) ~= "table" then
         error("[Humanoid] MoveTo options must be a table", 2)
     end
+    local untilFn = options.Until
+    if untilFn ~= nil and type(untilFn) ~= "function" then
+        error("[Humanoid] MoveTo option Until must be a function", 2)
+    end
     local goal = resolvePosition(target, owner)
     if goal == nil then
         error("[Humanoid] MoveTo target must be a Vector3, BasePart, Model or Player", 2)
@@ -488,6 +491,14 @@ function Humanoid:MoveTo(target, options)
             finished = true
             return
         end
+        -- 可选的外部中断谓词：返回假（或报错）即提前停下，reached 保持 false。
+        if untilFn then
+            local ok, keep = pcall(untilFn)
+            if not ok or not keep then
+                finished = true
+                return
+            end
+        end
         local position = activeRoot.Position
         local waypoint = waypoints[waypointIndex].Position
         local isLast = waypointIndex >= #waypoints
@@ -541,9 +552,10 @@ function Humanoid:MoveTo(target, options)
     stop()
 
     if not finished then
-        -- 超时：就地停下并广播零速度快照。
-        self.m_moveToken += 1
-        reached = false
+        self.m_moveToken += 1 -- 超时：取消可能残留的循环
+    end
+    if not reached then
+        -- 超时或被 Until 中断：就地停下并广播零速度快照。
         if not self.m_destroyed and player.Character == character and self.Parent == character then
             local activeRoot = self.RootPart
             if activeRoot then
@@ -556,64 +568,6 @@ function Humanoid:MoveTo(target, options)
     stopAnimation(animTrack, ownsAnim)
     self.MoveToFinished:Fire(reached)
     return reached
-end
-
--- 面向目标并挥动已装备的武器 Tool（Activate -> 保持 -> Deactivate）。
--- 返回是否发出了一次攻击；未装备 Tool 时返回 false，便于在循环中调用。
-function Humanoid:Attack(target, options)
-    if not Scheduler.CanYield() then
-        error("[Humanoid] Attack must run inside a LocalScript or Signal callback", 2)
-    end
-    local owner, player, character, root = characterContext(self)
-    options = options or {}
-    if type(options) ~= "table" then
-        error("[Humanoid] Attack options must be a table", 2)
-    end
-
-    -- 选择武器：显式指定或角色当前已装备的第一个 Tool。
-    local tool = options.Tool
-    if tool ~= nil then
-        if not Instance.is(tool) or tool.ClassName ~= "Tool" or tool.Parent ~= character then
-            error("[Humanoid] Attack Tool must be a Tool currently equipped on the Character", 2)
-        end
-    else
-        for _, child in ipairs(character:GetChildren()) do
-            if child.ClassName == "Tool" then
-                tool = child
-                break
-            end
-        end
-    end
-    if tool == nil then
-        return false
-    end
-
-    -- 面向目标（可用 options.Face = false 关闭）。
-    if options.Face ~= false and target ~= nil then
-        local goal = resolvePosition(target, owner)
-        if goal then
-            local position = root.Position
-            local dirX = goal.X - position.X
-            local dirZ = goal.Z - position.Z
-            if dirX * dirX + dirZ * dirZ > 1e-6 then
-                root.CFrame = facingCFrame(root.CFrame, position, dirX, dirZ)
-                root.AssemblyLinearVelocity = Vector3.new()
-                root.AssemblyAngularVelocity = Vector3.new()
-                owner:AyncPart(root)
-            end
-        end
-    end
-
-    tool:Activate()
-    local hold = if type(options.HoldSeconds) == "number" then options.HoldSeconds else 0.1
-    if hold > 0 then
-        Task.wait(hold)
-        if self.m_destroyed or player.Character ~= character or tool.Parent ~= character then
-            return true
-        end
-    end
-    tool:Deactivate()
-    return true
 end
 
 -- 把角度规整到 (-pi, pi]，用于取最短转向方向。
@@ -653,6 +607,9 @@ function Humanoid:TurnTo(target, options)
         end
         targetYaw = math.atan2(-dirX, -dirZ)
     end
+
+    -- 平滑"跟枪"：目标是实例（Player/部件/Model）且 Track 开启时，每帧重新瞄准其当前位置。
+    local trackTarget = options.Track == true and type(target) ~= "number" and Instance.is(target)
 
     local turnSpeed = options.TurnSpeed
 
@@ -705,6 +662,19 @@ function Humanoid:TurnTo(target, options)
         if activeRoot == nil then
             finished = true
             return
+        end
+        -- 跟枪：每帧用目标当前位置更新目标朝向角。
+        if trackTarget then
+            local goal = resolvePosition(target, owner)
+            if goal == nil then
+                finished = true -- 跟踪目标已消失
+                return
+            end
+            local pos = activeRoot.Position
+            local dx, dz = goal.X - pos.X, goal.Z - pos.Z
+            if dx * dx + dz * dz > 1e-8 then
+                targetYaw = math.atan2(-dx, -dz)
+            end
         end
         local _, currentYaw = activeRoot.CFrame:ToOrientation()
         local diff = wrapAngle(targetYaw - currentYaw)
