@@ -35,6 +35,39 @@ function CFrame:WithPosition(position)
     return CFrame.new(position.X, position.Y, position.Z, table.unpack(self.Rotation, 1, 9))
 end
 
+function CFrame.__mul(a, b)
+    local ar = a.Rotation
+    local br = b.Rotation
+    local ap = a.Position
+    local bp = b.Position
+    return CFrame.new(
+        ap.X + ar[1] * bp.X + ar[2] * bp.Y + ar[3] * bp.Z,
+        ap.Y + ar[4] * bp.X + ar[5] * bp.Y + ar[6] * bp.Z,
+        ap.Z + ar[7] * bp.X + ar[8] * bp.Y + ar[9] * bp.Z,
+        ar[1] * br[1] + ar[2] * br[4] + ar[3] * br[7],
+        ar[1] * br[2] + ar[2] * br[5] + ar[3] * br[8],
+        ar[1] * br[3] + ar[2] * br[6] + ar[3] * br[9],
+        ar[4] * br[1] + ar[5] * br[4] + ar[6] * br[7],
+        ar[4] * br[2] + ar[5] * br[5] + ar[6] * br[8],
+        ar[4] * br[3] + ar[5] * br[6] + ar[6] * br[9],
+        ar[7] * br[1] + ar[8] * br[4] + ar[9] * br[7],
+        ar[7] * br[2] + ar[8] * br[5] + ar[9] * br[8],
+        ar[7] * br[3] + ar[8] * br[6] + ar[9] * br[9])
+end
+
+function CFrame.Angles(x, y, z)
+    -- Roblox Angles uses Rx * Ry * Rz; arguments are radians.
+    local sx, cx = math.sin(x), math.cos(x)
+    local sy, cy = math.sin(y), math.cos(y)
+    local sz, cz = math.sin(z), math.cos(z)
+    return CFrame.new(0, 0, 0,
+        cy * cz, -cy * sz, sy,
+        cx * sz + sx * sy * cz, cx * cz - sx * sy * sz, -sx * cy,
+        sx * sz - cx * sy * cz, sx * cz + cx * sy * sz, cx * cy)
+end
+
+CFrame.fromEulerAnglesXYZ = CFrame.Angles
+
 function CFrame.fromOrientation(x, y, z)
     -- Roblox Orientation uses YXZ, with arguments in X, Y, Z order (radians).
     local sx, cx = math.sin(x), math.cos(x)

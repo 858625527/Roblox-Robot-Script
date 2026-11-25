@@ -322,6 +322,8 @@ readValue = function(reader, valueType, enumIndex, context)
         return value
     elseif valueType == 0x37 then -- Security::Capabilities, fixed UInt64
         return {low = reader:readUInt32LE(), high = reader:readUInt32LE()}
+    elseif valueType == 0x39 then -- ReplicationPV in the ordinary property stream uses full precision.
+        return PhysicsCodec.Decode(reader, 0)
     elseif valueType == 0x3A then -- FacsReplicationData
         return FacsCodec.Decode(reader)
     elseif valueType == 0x3B then -- Standalone NetAssetHandle

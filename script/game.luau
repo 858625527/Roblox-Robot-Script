@@ -399,8 +399,8 @@ function Game:AyncParts(parts)
         return true
     end
     local schema = self.m_schema
-    if schema == nil or bit32.band(schema.engineNetConfiguration.low, 1) == 0 then
-        error("[Physics] the session has no ISR Schema", 2)
+    if schema == nil then
+        error("[Physics] the session's 0x97 Schema is not loaded", 2)
     end
     local capabilities = GetServerCapabilities()
     if bit32.band(capabilities.high, 0x00200000) ~= 0
@@ -420,7 +420,11 @@ function Game:AyncParts(parts)
             error("[Physics] target must be a BasePart from the active session", 2)
         end
         local class = schema.classes[part.m_classId]
-        local propertyIndex = class.isrPropertyIndices and class.isrPropertyIndices.ReplicationPV
+        -- Configuration bit 0 is not an ISR table-presence flag.
+        if class.isrProperties == nil then
+            error("[Physics] Schema has no ISR property table for " .. class.name, 2)
+        end
+        local propertyIndex = class.isrPropertyIndices.ReplicationPV
         if propertyIndex == nil or class.isrProperties[propertyIndex + 1].type ~= 0x39 then
             error("[Physics] Schema has no supported ReplicationPV for " .. class.name, 2)
         end
